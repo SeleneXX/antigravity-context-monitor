@@ -4,6 +4,8 @@
   let lastData = null;
   let initialUiVersion = window.__MONITOR_UI_VERSION__ || null;
   let toastTimer = null;
+  // 记录用户手动折叠的子 DSH 分组（默认展开），防止 1.5s 轮询重绘丢失折叠状态
+  const collapsedChildDshGroups = new Set();
 
   function formatNumber(num) {
     if (!num) return '0';
@@ -199,7 +201,10 @@
 
   function renderStatsTiles(data, subList) {
     const summary = data.allAgentsSummary || {};
-    document.getElementById('statsSubCountBadge').textContent = subList.length;
+    // 全量汇总严格仅统计 AGY 原生主代理与 Subagents，绝不将外部 DSH Worker 计入角标或汇总指标
+    const nativeSubCount = summary.subagentsCount ?? subList.filter((s) => !s.isDshWorker).length;
+    const hasDshWorkers = Boolean(data.dshWorkersInfo && data.dshWorkersInfo.totalWorkers > 0);
+    document.getElementById('statsSubCountBadge').textContent = nativeSubCount;
     if (data.conversationId) {
       document.getElementById('convIdShort').textContent = data.conversationId.slice(0, 8);
     }
@@ -262,15 +267,15 @@
     const cardAllHitEl = document.getElementById('cardAllHitRate');
     cardAllHitEl.textContent = `${allRate}%`;
     applyCacheTierClass(cardAllHitEl, allTier);
-    cardAllHitEl.setAttribute('title', `全量综合缓存分级: ${allTier.label} (${allTier.range})`);
-    document.getElementById('cardAllHitRateSub').textContent = `全量命中: ${formatNumber(allCacheTok)} tok · 含全部 Subagents`;
+    cardAllHitEl.setAttribute('title', `全量综合缓存分级: ${allTier.label} (${allTier.range})${hasDshWorkers ? ' · 仅统计 AGY，不含 DSH Worker' : ''}`);
+    document.getElementById('cardAllHitRateSub').textContent = `全量命中: ${formatNumber(allCacheTok)} tok · 含全部 AGY Subagents${hasDshWorkers ? '（不含 DSH）' : ''}`;
     document.getElementById('cardAllTotalTok').textContent = formatNumber(summary.combinedSessionTokens || data.sessionTotalTokens || 0);
     document.getElementById('cardAllOutputBreakdown').textContent = `🧠 思考: ${formatNumber(summary.combinedThinkingTokens || data.sessionThinkingTokens || 0)} · 💬 正文: ${formatNumber(summary.combinedResponseTokens || data.sessionResponseTokens || 0)}`;
 
     const allTpsVal = summary.combinedTps || summary.combinedTokPerSec || tpsVal;
     const allPeakVal = summary.combinedPeakTps || peakTpsVal || allTpsVal;
     document.getElementById('cardAllTps').textContent = allTpsVal > 0 ? `${allTpsVal} tok/s` : '--';
-    document.getElementById('cardAllTpsSub').textContent = `集群峰值: ${allPeakVal > 0 ? allPeakVal + ' tok/s' : '--'} · 主 + ${summary.subagentsCount ?? subList.length} 个 Subagents`;
+    document.getElementById('cardAllTpsSub').textContent = `集群峰值: ${allPeakVal > 0 ? allPeakVal + ' tok/s' : '--'} · 主 + ${nativeSubCount} 个 Subagents${hasDshWorkers ? '（不含 DSH）' : ''}`;
 
     const allTtftVal = summary.combinedTtft > 0 ? `${summary.combinedTtft}s` : data.ttft > 0 ? `${data.ttft}s` : '--';
     document.getElementById('cardAllTtft').textContent = allTtftVal;
@@ -279,24 +284,184 @@
     document.getElementById('statsAllView').style.display = statsTab === 'all' ? 'grid' : 'none';
   }
 
+  function renderSingleAgentCard(sa, { isChild = false } = {}) {
+    let statusClass = 'done';
+    let statusText = 'DONE';
+    let cardExtraClass = isChild ? 'subagent-child-card' : '';
+    if (sa.status === 'RUNNING') {
+      statusClass = 'running';
+      statusText = sa.statusDetail ? `RUNNING · ${sa.statusDetail}` : 'RUNNING';
+      cardExtraClass = `${cardExtraClass} running`.trim();
+    } else if (sa.status === 'WAITING') {
+      statusClass = 'waiting';
+      statusText = sa.statusDetail ? `WAITING · ${sa.statusDetail}` : 'WAITING · 看板待命';
+    } else if (sa.status === 'STOPPED') {
+      statusClass = 'stopped';
+      statusText = sa.statusDetail && sa.statusDetail !== '已中止' ? `STOPPED · ${sa.statusDetail}` : 'STOPPED';
+    }
+
+    const speedVal = sa.tps || sa.tokPerSec || 0;
+    const speedHtml = speedVal > 0 ? `${speedVal} tok/s` : '--';
+    const ttftHtml = sa.ttft > 0 ? ` <span style="font-size:10px;color:var(--accent-blue)">(${sa.ttft}s)</span>` : '';
+    const speedTitle = speedVal > 0
+      ? `最新纯流式: ${speedVal} tok/s · 近5步中位: ${sa.medianTps || speedVal} tok/s · 峰值: ${sa.peakTps || speedVal} tok/s`
+      : '暂无速度样本';
+    const saRate = sa.cacheHitRate || 0;
+    const saTier = getCacheTier(saRate, sa.sessionCacheTokens, sa.cacheGrade);
+    const dshTagHtml = sa.isDshWorker
+      ? `<span class="dsh-tag" title="DeepSeek Harness 后台会话（独立统计，不计入 AGY 汇总与账本）">DSH</span>`
+      : '';
+    const dshAgentsHtml =
+      sa.isDshWorker && sa.dshAgentsCount > 1
+        ? `<span class="workspace-tag" title="内部共 ${sa.dshAgentsCount} 个协作 Agent">${sa.dshAgentsCount} agents</span>`
+        : '';
+    const dshBoardHtml =
+      sa.isDshWorker && sa.dshTeamProgress
+        ? `<span class="workflow-tag" title="DSH Teams 共享任务板进度">看板 ${escapeHtml(sa.dshTeamProgress)}</span>`
+        : '';
+    const wsTagHtml =
+      sa.workspaceMode && sa.workspaceMode !== 'inherit'
+        ? `<span class="workspace-tag">${escapeHtml(sa.workspaceMode)}</span>`
+        : '';
+    const wfTagHtml = sa.isWorkflow
+      ? `<span class="workflow-tag" title="${escapeHtml(sa.workflowDescription || 'Dynamic Workflow Agent')}">WORKFLOW</span>`
+      : '';
+
+    const childDshList = !isChild && Array.isArray(sa.childDshWorkers) ? sa.childDshWorkers : [];
+    const childDshRunning = childDshList.filter((c) => c.status === 'RUNNING').length;
+    const childDshCountTag =
+      childDshList.length > 0
+        ? `<span class="child-dsh-pill${childDshRunning > 0 ? ' has-running' : ''}" title="该子代理唤起了 ${childDshList.length} 个 DSH Worker${childDshRunning > 0 ? `（${childDshRunning} 运行中）` : ''}">↳ 🐋 ${childDshList.length} DSH</span>`
+        : '';
+    const roleIcon = sa.isDshWorker ? '🐋' : sa.isSwarm ? '🐝' : sa.isWorkflow ? '🔀' : '🤖';
+
+    const promptValHtml =
+      sa.isDshWorker && sa.dshContextPct !== undefined
+        ? `${formatNumber(sa.totalPromptTokens || 0)} <span style="font-size:10px;color:var(--text-muted)">(${sa.dshContextPct}%)</span>`
+        : formatNumber(sa.totalPromptTokens || 0);
+    const outputLbl =
+      sa.isDshWorker && !(sa.sessionThinkingTokens > 0) ? '累计输出' : '思考 / 正文';
+    const outputValHtml =
+      sa.isDshWorker && !(sa.sessionThinkingTokens > 0)
+        ? `📤 ${formatNumber(sa.outputTokens || 0)}`
+        : `🧠${formatNumber(sa.sessionThinkingTokens || 0)} / 💬${formatNumber(sa.sessionResponseTokens || 0)}`;
+    const speedLbl = sa.isDshWorker ? '生成速度 · 轮次' : '生成速度 · TTFT';
+    const speedExtraHtml = sa.isDshWorker
+      ? sa.turns > 0
+        ? ` <span style="font-size:10px;color:var(--text-muted)">(${sa.turns} turns)</span>`
+        : ''
+      : ttftHtml;
+    const metaLeftHtml = sa.isDshWorker
+      ? `<span>Task: ${escapeHtml(sa.id || '')}${sa.dshSessionId ? ` · Session: ${escapeHtml(sa.dshSessionId.slice(0, 14))}…` : ''}${sa.dshRunCount > 1 ? ` · 续跑 ${sa.dshRunCount} 轮` : ''}</span>`
+      : `<span>UUID: ${escapeHtml((sa.id || '').slice(0, 8))}...${escapeHtml((sa.id || '').slice(-4))}</span>`;
+
+    // 若该 AGY Subagent 唤起了 DSH Worker，在其卡片下方挂载层级子 Tab 面板
+    let childrenHtml = '';
+    if (childDshList.length > 0) {
+      const parentKey = sa.id || '';
+      const isCollapsed = collapsedChildDshGroups.has(parentKey);
+      const childRunBadge =
+        childDshRunning > 0
+          ? `<span class="child-dsh-run-badge"><span class="child-dsh-run-dot"></span>${childDshRunning} 运行中</span>`
+          : '';
+      const childCardsHtml = isCollapsed
+        ? ''
+        : `<div class="subagent-children-list">${childDshList.map((c) => renderSingleAgentCard(c, { isChild: true })).join('')}</div>`;
+      childrenHtml = `
+        <div class="subagent-children-wrap${isCollapsed ? ' collapsed' : ''}">
+          <button type="button" class="subagent-children-toggle" data-child-dsh-parent="${escapeHtml(parentKey)}" aria-expanded="${!isCollapsed}">
+            <span class="child-toggle-left">
+              <span class="child-toggle-caret">${isCollapsed ? '▸' : '▾'}</span>
+              <span>🐋 子调用 DSH Worker</span>
+              <span class="child-toggle-count">${childDshList.length}</span>
+              ${childRunBadge}
+            </span>
+            <span class="child-toggle-hint">独立统计 · 不计入 AGY 汇总</span>
+          </button>
+          ${childCardsHtml}
+        </div>
+      `;
+    }
+
+    return `
+      <div class="subagent-card ${cardExtraClass}">
+        <div class="subagent-header">
+          <div class="subagent-title">
+            <span>${roleIcon} ${escapeHtml(sa.role || 'Subagent Worker')}</span>
+            ${dshTagHtml}
+            ${wfTagHtml}
+            <span class="type-tag">${escapeHtml(sa.typeName || 'subagent')}</span>
+            ${childDshCountTag}
+            ${dshAgentsHtml}
+            ${dshBoardHtml}
+            ${wsTagHtml}
+            <span class="model-tag model-${escapeHtml(sa.modelKey || 'flash')}">${escapeHtml(sa.modelBadge || sa.model || '⚡ Flash')}</span>
+          </div>
+          <span class="status-tag ${statusClass}">${escapeHtml(statusText)}</span>
+        </div>
+        <div class="subagent-metrics">
+          <div class="subagent-metric-item">
+            <span class="metric-lbl">执行步骤</span>
+            <span class="metric-val">${sa.steps || 0} steps</span>
+          </div>
+          <div class="subagent-metric-item">
+            <span class="metric-lbl">活跃 Prompt</span>
+            <span class="metric-val">${promptValHtml}</span>
+          </div>
+          <div class="subagent-metric-item" title="缓存分级: ${escapeHtml(saTier.label)} (${escapeHtml(saTier.range)}) · 累计命中 ${formatNumber(sa.sessionCacheTokens || 0)} tok">
+            <span class="metric-lbl">Cache 命中率</span>
+            <span class="metric-val cache-tier-${saTier.key}">${saRate}%</span>
+          </div>
+          <div class="subagent-metric-item">
+            <span class="metric-lbl">${outputLbl}</span>
+            <span class="metric-val" style="color:#c0caf5">${outputValHtml}</span>
+          </div>
+          <div class="subagent-metric-item" title="${escapeHtml(speedTitle)}">
+            <span class="metric-lbl">${speedLbl}</span>
+            <span class="metric-val" style="color:var(--accent-purple)">${speedHtml}${speedExtraHtml}</span>
+          </div>
+          <div class="subagent-metric-item">
+            <span class="metric-lbl">累计 Token</span>
+            <span class="metric-val">${formatNumber(sa.sessionTotalTokens || sa.totalTokens || 0)}</span>
+          </div>
+        </div>
+        <div class="subagent-meta">
+          ${metaLeftHtml}
+          <span>模型层级: <strong style="color:#c0caf5">${escapeHtml(sa.modelBadge || sa.model || '⚡ Flash')}</strong>${sa.modelDesc ? ` <span style="color:var(--text-muted)">(${escapeHtml(sa.modelDesc)})</span>` : ''}</span>
+        </div>
+        ${childrenHtml}
+      </div>
+    `;
+  }
+
   function renderSubagents(subList) {
-    const runningCount = subList.filter((s) => s.status === 'RUNNING').length;
-    const waitingCount = subList.filter((s) => s.status === 'WAITING').length;
+    const nativeList = subList.filter((s) => !s.isDshWorker);
+    const topDshList = subList.filter((s) => s.isDshWorker);
+    const nestedDshList = nativeList.flatMap((s) => (Array.isArray(s.childDshWorkers) ? s.childDshWorkers : []));
+    const allDshList = [...topDshList, ...nestedDshList];
+    const allItems = [...nativeList, ...allDshList];
+
+    const runningCount = allItems.filter((s) => s.status === 'RUNNING').length;
+    const waitingCount = nativeList.filter((s) => s.status === 'WAITING').length;
     const headerBadge = document.getElementById('subagentsHeaderBadge');
+    const countParts = [];
+    if (nativeList.length > 0) countParts.push(`${nativeList.length} 个子智能体`);
+    if (allDshList.length > 0) countParts.push(`${allDshList.length} 个 DSH`);
+    const countLabel = countParts.length > 0 ? countParts.join(' · ') : '0 个子智能体';
     const stateNotes = [];
     if (runningCount > 0) stateNotes.push(`${runningCount} 运行中`);
     if (waitingCount > 0) stateNotes.push(`${waitingCount} 待命`);
     headerBadge.textContent =
-      stateNotes.length > 0 ? `${subList.length} 个子智能体 (${stateNotes.join(' · ')})` : `${subList.length} 个子智能体`;
+      stateNotes.length > 0 ? `${countLabel} (${stateNotes.join(' · ')})` : countLabel;
 
     const container = document.getElementById('subagentsContent');
     if (!subList || subList.length === 0) {
       container.innerHTML = `
         <div class="subagent-empty">
           <div class="subagent-empty-icon">🛡️</div>
-          <div class="subagent-empty-title">当前会话未唤起 Subagent / Workflow / Swarm</div>
+          <div class="subagent-empty-title">当前会话未唤起 Subagent / Workflow / Swarm / DSH Worker</div>
           <div class="subagent-empty-desc">
-            所有任务均在主 Agent 上下文中完成。当唤起 <code>invoke_subagent</code>、<code>run_workflow</code> 或启用 <code>Swarm Mode</code> 时，各子智能体与 Worker 的独立 Token 消耗、看板待命态与真实模型层级将在此实时呈现。
+            所有任务均在主 Agent 上下文中完成。当唤起 <code>invoke_subagent</code>、<code>run_workflow</code>、<code>Swarm Mode</code> 或 <code>dsh_spawn</code> 时，各子智能体与 Worker 的独立 Token 消耗、运行状态与真实模型层级将在此实时呈现。
           </div>
         </div>
       `;
@@ -305,88 +470,7 @@
 
     // 保持滚动条纵向位置，避免 1.5 秒定时轮询重绘导致滚动跳回顶部
     const prevScrollTop = container.scrollTop;
-
-    const cardsHtml = subList
-      .map((sa) => {
-        let statusClass = 'done';
-        let statusText = 'DONE';
-        let cardExtraClass = '';
-        if (sa.status === 'RUNNING') {
-          statusClass = 'running';
-          statusText = sa.statusDetail ? `RUNNING · ${sa.statusDetail}` : 'RUNNING';
-          cardExtraClass = 'running';
-        } else if (sa.status === 'WAITING') {
-          statusClass = 'waiting';
-          statusText = sa.statusDetail ? `WAITING · ${sa.statusDetail}` : 'WAITING · 看板待命';
-        } else if (sa.status === 'STOPPED') {
-          statusClass = 'stopped';
-          statusText = sa.statusDetail && sa.statusDetail !== '已中止' ? `STOPPED · ${sa.statusDetail}` : 'STOPPED';
-        }
-
-        const speedVal = sa.tps || sa.tokPerSec || 0;
-        const speedHtml = speedVal > 0 ? `${speedVal} tok/s` : '--';
-        const ttftHtml = sa.ttft > 0 ? ` <span style="font-size:10px;color:var(--accent-blue)">(${sa.ttft}s)</span>` : '';
-        const speedTitle = speedVal > 0
-          ? `最新纯流式: ${speedVal} tok/s · 近5步中位: ${sa.medianTps || speedVal} tok/s · 峰值: ${sa.peakTps || speedVal} tok/s`
-          : '暂无速度样本';
-        const saRate = sa.cacheHitRate || 0;
-        const saTier = getCacheTier(saRate, sa.sessionCacheTokens, sa.cacheGrade);
-        const wsTagHtml =
-          sa.workspaceMode && sa.workspaceMode !== 'inherit'
-            ? `<span class="workspace-tag">${escapeHtml(sa.workspaceMode)}</span>`
-            : '';
-        const wfTagHtml = sa.isWorkflow
-          ? `<span class="workflow-tag" title="${escapeHtml(sa.workflowDescription || 'Dynamic Workflow Agent')}">WORKFLOW</span>`
-          : '';
-        const roleIcon = sa.isSwarm ? '🐝' : sa.isWorkflow ? '🔀' : '🤖';
-
-        return `
-          <div class="subagent-card ${cardExtraClass}">
-            <div class="subagent-header">
-              <div class="subagent-title">
-                <span>${roleIcon} ${escapeHtml(sa.role || 'Subagent Worker')}</span>
-                ${wfTagHtml}
-                <span class="type-tag">${escapeHtml(sa.typeName || 'subagent')}</span>
-                ${wsTagHtml}
-                <span class="model-tag model-${escapeHtml(sa.modelKey || 'flash')}">${escapeHtml(sa.modelBadge || sa.model || '⚡ Flash')}</span>
-              </div>
-              <span class="status-tag ${statusClass}">${escapeHtml(statusText)}</span>
-            </div>
-            <div class="subagent-metrics">
-              <div class="subagent-metric-item">
-                <span class="metric-lbl">执行步骤</span>
-                <span class="metric-val">${sa.steps || 0} steps</span>
-              </div>
-              <div class="subagent-metric-item">
-                <span class="metric-lbl">活跃 Prompt</span>
-                <span class="metric-val">${formatNumber(sa.totalPromptTokens || 0)}</span>
-              </div>
-              <div class="subagent-metric-item" title="缓存分级: ${escapeHtml(saTier.label)} (${escapeHtml(saTier.range)}) · 累计命中 ${formatNumber(sa.sessionCacheTokens || 0)} tok">
-                <span class="metric-lbl">Cache 命中率</span>
-                <span class="metric-val cache-tier-${saTier.key}">${saRate}%</span>
-              </div>
-              <div class="subagent-metric-item">
-                <span class="metric-lbl">思考 / 正文</span>
-                <span class="metric-val" style="color:#c0caf5">🧠${formatNumber(sa.sessionThinkingTokens || 0)} / 💬${formatNumber(sa.sessionResponseTokens || 0)}</span>
-              </div>
-              <div class="subagent-metric-item" title="${escapeHtml(speedTitle)}">
-                <span class="metric-lbl">生成速度 · TTFT</span>
-                <span class="metric-val" style="color:var(--accent-purple)">${speedHtml}${ttftHtml}</span>
-              </div>
-              <div class="subagent-metric-item">
-                <span class="metric-lbl">累计 Token</span>
-                <span class="metric-val">${formatNumber(sa.sessionTotalTokens || sa.totalTokens || 0)}</span>
-              </div>
-            </div>
-            <div class="subagent-meta">
-              <span>UUID: ${escapeHtml((sa.id || '').slice(0, 8))}...${escapeHtml((sa.id || '').slice(-4))}</span>
-              <span>模型层级: <strong style="color:#c0caf5">${escapeHtml(sa.modelBadge || sa.model || '⚡ Flash')}</strong>${sa.modelDesc ? ` <span style="color:var(--text-muted)">(${escapeHtml(sa.modelDesc)})</span>` : ''}</span>
-            </div>
-          </div>
-        `;
-      })
-      .join('');
-
+    const cardsHtml = subList.map((sa) => renderSingleAgentCard(sa, { isChild: false })).join('');
     container.innerHTML = `<div class="subagent-list">${cardsHtml}</div>`;
     container.scrollTop = prevScrollTop;
   }
@@ -537,6 +621,22 @@
     renderBreakdown(data, currentWindow);
     renderHistory(data.history || []);
   }
+
+  // Subagent 下嵌套子 DSH 分组的折叠/展开切换（事件委托，不受 1.5s 轮询重绘影响）
+  document.getElementById('subagentsContent')?.addEventListener('click', (ev) => {
+    const toggleBtn = ev.target.closest('.subagent-children-toggle');
+    if (!toggleBtn) return;
+    const parentId = toggleBtn.getAttribute('data-child-dsh-parent');
+    if (!parentId) return;
+    if (collapsedChildDshGroups.has(parentId)) {
+      collapsedChildDshGroups.delete(parentId);
+    } else {
+      collapsedChildDshGroups.add(parentId);
+    }
+    if (lastData) {
+      renderSubagents(lastData.subagents || []);
+    }
+  });
 
   // 统计详情 Tab 切换
   document.getElementById('tabStatsMain')?.addEventListener('click', () => {

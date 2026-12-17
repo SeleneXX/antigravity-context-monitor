@@ -198,7 +198,9 @@ export function getSessionSnapshot({
     force,
   });
 
-  // 聚合主 Agent 与全部 Subagents 的全局吞吐数据
+  // 仅聚合主 Agent 与原生 AGY Subagents 的全局吞吐数据（严格排除 DSH Worker，避免外部 DeepSeek 消耗混入 AGY 汇总）
+  const nativeSubagents = subagents.filter((sa) => !sa.isDshWorker);
+
   let combinedTotalPrompt = stats.totalPromptTokens || 0;
   let combinedOutputTokens = stats.outputTokens || 0;
   let combinedThinkingTokens = stats.sessionThinkingTokens || 0;
@@ -218,7 +220,7 @@ export function getSessionSnapshot({
   if ((stats.e2eTps || 0) > 0) e2eTpsSamples.push(stats.e2eTps);
   if ((stats.ttft || 0) > 0) ttftSamples.push(stats.ttft);
 
-  for (const sa of subagents) {
+  for (const sa of nativeSubagents) {
     combinedTotalPrompt += sa.totalPromptTokens || 0;
     combinedOutputTokens += sa.outputTokens || 0;
     combinedThinkingTokens += sa.sessionThinkingTokens || 0;
@@ -256,8 +258,8 @@ export function getSessionSnapshot({
       : stats.ttft || 0;
 
   const allAgentsSummary = {
-    totalAgents: 1 + subagents.length,
-    subagentsCount: subagents.length,
+    totalAgents: 1 + nativeSubagents.length,
+    subagentsCount: nativeSubagents.length,
     combinedSteps,
     combinedTotalPrompt,
     combinedOutputTokens,
@@ -302,6 +304,23 @@ export function getSessionSnapshot({
         }
       : null;
 
+  const topLevelDshWorkers = subagents.filter((sa) => sa.isDshWorker);
+  const nestedDshWorkers = nativeSubagents.flatMap((sa) =>
+    Array.isArray(sa.childDshWorkers) ? sa.childDshWorkers : []
+  );
+  const allDshWorkers = [...topLevelDshWorkers, ...nestedDshWorkers];
+  const dshWorkersInfo =
+    allDshWorkers.length > 0
+      ? {
+          totalWorkers: allDshWorkers.length,
+          topLevelWorkers: topLevelDshWorkers.length,
+          nestedWorkers: nestedDshWorkers.length,
+          running: allDshWorkers.filter((s) => s.status === 'RUNNING').length,
+          done: allDshWorkers.filter((s) => s.status === 'DONE').length,
+          stopped: allDshWorkers.filter((s) => s.status === 'STOPPED').length,
+        }
+      : null;
+
   // 移除内部私有索引字段后再序列化输出
   const { _parentIndex, _lifecycle, _latestPlannerModelId, _logMtimeMs, ...publicStats } = stats;
 
@@ -313,6 +332,7 @@ export function getSessionSnapshot({
     subagents,
     swarmInfo,
     workflowInfo,
+    dshWorkersInfo,
     allAgentsSummary,
   };
 }

@@ -25,10 +25,19 @@ import {
 const UUID_REGEX_GLOBAL = /[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/gi;
 const SENDER_UUID_REGEX = /sender=([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})(?:\/([^\s\n"]+))?/i;
 const BG_TASK_START_REGEX = /background task with task id:\s*([^\s\n"]+)/i;
-const BG_TASK_FINISH_REGEX = /Task id ["']?([^"'\s\n]+)["']? finished/i;
+const BG_TASK_FINISH_REGEX =
+  /Task id ["']?([^"'\s\n]+)["']? (?:finished|was canceled|was cancelled|canceled|cancelled|failed|stopped)/i;
+const SUBAGENT_ERROR_STOP_REGEX =
+  /The subagent [^\n]*?with id ["']([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})["'] encountered an error and has either stopped or failed to start execution(?::\s*([^\n<]+))?/i;
+const SUBAGENT_IDLE_REGEX =
+  /Subagent ([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}) has gone idle/i;
+const MESSAGE_SENT_TO_REGEX =
+  /Message sent to ["']([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})["']/i;
+const COMPLETED_AT_REGEX = /Completed At:\s*([^\s\n]+)/i;
 const WORKFLOW_AGENT_LINE_REGEX =
   /^\s*-\s*\[agent:([^\]]+)\]\s+(.+?):\s+(done|failed|error|cancelled|canceled|timeout|running)\s+\(([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\)/gim;
 const WORKFLOW_TITLE_REGEX = /Workflow\s+"([^"\n]+)"/;
+const DSH_TASK_ID_REGEX = /"task_id"\s*:\s*"(dsh-[A-Za-z0-9._-]+)"/g;
 
 /**
  * 从 run_workflow 输出文本（GENERIC / SYSTEM_MESSAGE / task-*.log）中提取子代理记录作为文本兜底
@@ -185,8 +194,12 @@ function parseTranscriptFromDisk(logPath, stat, conversationsDir = CONVERSATIONS
     workflowTaskLogs: [], // [{ logFile, spawnStepIndex, spawnTimeMs, workflowDescription }]
     dispatchesBySubId: new Map(),
     repliesBySubId: new Map(),
+    idlesBySubId: new Map(), // subId -> timeMs（AGY 系统下发的 Subagent has gone idle 通知）
+    errorsBySubId: new Map(), // subId -> { timeMs, message }（AGY 系统下发的子代理异常终止通知）
     killsBySubId: new Map(),
     swarmModelsByName: new Map(), // Swarm 成员名 -> model id
+    swarmKillsByName: new Map(), // Swarm 成员名 -> kill timeMs
+    dshWorkers: new Map(), // taskId -> { taskId, spawnStepIndex, spawnTimeMs }（本会话或子代理调用过 dsh_spawn 时填充）
     globalKillTimeMs: 0,
   };
 
@@ -217,6 +230,29 @@ function parseTranscriptFromDisk(logPath, stat, conversationsDir = CONVERSATIONS
   let latestPlannerModelId = '';
   let pendingBatchRemaining = 0;
   let lastStepTimeMs = cycleStartTimeMs;
+  let lastStepIndex = 0;
+
+  // 提取紧随工具调用之后的 GENERIC 完成时间，消除 PLANNER_RESPONSE 创建时间早于实际 kill/send 执行时间的时间戳竞态
+  const resolveToolBatchFinishMs = (plannerIdx, toolCount, fallbackMs) => {
+    let bestMs = fallbackMs || 0;
+    const limit = Math.min(items.length, plannerIdx + 2 + Math.max(1, toolCount) * 2);
+    for (let j = plannerIdx + 1; j < limit; j++) {
+      const nextIt = items[j];
+      if (!nextIt || nextIt.type === 'PLANNER_RESPONSE') break;
+      if (nextIt.created_at) {
+        const t = new Date(nextIt.created_at).getTime();
+        if (Number.isFinite(t) && t > bestMs) bestMs = t;
+      }
+      if (typeof nextIt.content === 'string') {
+        const cm = nextIt.content.match(COMPLETED_AT_REGEX);
+        if (cm && cm[1]) {
+          const ct = new Date(cm[1]).getTime();
+          if (Number.isFinite(ct) && ct > bestMs) bestMs = ct;
+        }
+      }
+    }
+    return bestMs || stat.mtimeMs;
+  };
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
@@ -226,6 +262,9 @@ function parseTranscriptFromDisk(logPath, stat, conversationsDir = CONVERSATIONS
 
     if (item.step_index && item.step_index > steps) {
       steps = item.step_index;
+    }
+    if (typeof item.step_index === 'number' && item.step_index >= lastStepIndex) {
+      lastStepIndex = item.step_index;
     }
 
     const textContent = typeof item.content === 'string' ? item.content : '';
@@ -265,6 +304,47 @@ function parseTranscriptFromDisk(logPath, stat, conversationsDir = CONVERSATIONS
       if (textContent.includes('All your subagents and background tasks have been stopped')) {
         if (itemTimeMs > parentIndex.globalKillTimeMs) {
           parentIndex.globalKillTimeMs = itemTimeMs || stat.mtimeMs;
+        }
+      }
+      // 捕获新版 AGY 经 sender=system 下发的子代理异常中止通知（子代理 transcript 可能不写 ERROR_MESSAGE）
+      const subErrMatch = textContent.match(SUBAGENT_ERROR_STOP_REGEX);
+      if (subErrMatch && subErrMatch[1] && subErrMatch[1] !== convId) {
+        const sid = subErrMatch[1];
+        const errTs = itemTimeMs || stat.mtimeMs;
+        const prevErr = parentIndex.errorsBySubId.get(sid);
+        if (!prevErr || errTs >= prevErr.timeMs) {
+          parentIndex.errorsBySubId.set(sid, {
+            timeMs: errTs,
+            message: String(subErrMatch[2] || '').trim().slice(0, 140),
+          });
+        }
+        if (!parentIndex.discoveredSubIds.has(sid)) {
+          parentIndex.discoveredSubIds.set(sid, {
+            id: sid,
+            role: 'Subagent Worker',
+            typeName: 'subagent',
+            spawnStepIndex: item.step_index || 0,
+          });
+        }
+      }
+      // 捕获 AGY 下发的子代理进入空闲/结束通知（即使子代理未显式成功调用 send_message）
+      const subIdleMatch = textContent.match(SUBAGENT_IDLE_REGEX);
+      if (subIdleMatch && subIdleMatch[1] && subIdleMatch[1] !== convId) {
+        const sid = subIdleMatch[1];
+        const idleTs = itemTimeMs || stat.mtimeMs;
+        if (idleTs > (parentIndex.idlesBySubId.get(sid) || 0)) {
+          parentIndex.idlesBySubId.set(sid, idleTs);
+        }
+        if (idleTs > (parentIndex.repliesBySubId.get(sid) || 0)) {
+          parentIndex.repliesBySubId.set(sid, idleTs);
+        }
+        if (!parentIndex.discoveredSubIds.has(sid)) {
+          parentIndex.discoveredSubIds.set(sid, {
+            id: sid,
+            role: 'Subagent Worker',
+            typeName: 'subagent',
+            spawnStepIndex: item.step_index || 0,
+          });
         }
       }
       // 捕获异步后台 run_workflow 完成通知中的子代理列表
@@ -373,6 +453,30 @@ function parseTranscriptFromDisk(logPath, stat, conversationsDir = CONVERSATIONS
       activeToolChars += textContent.length;
       interruptedByRestart = false;
       if (pendingBatchRemaining > 0) pendingBatchRemaining--;
+
+      // 兜底捕获 send_message 的实际投递目标（防止 compact 日志截断长 Message 时连带截断 Recipient 参数）
+      const sentToMatch = textContent.match(MESSAGE_SENT_TO_REGEX);
+      if (sentToMatch && sentToMatch[1] && sentToMatch[1] !== convId) {
+        const rec = sentToMatch[1];
+        let sentMs = itemTimeMs || stat.mtimeMs;
+        const cm = textContent.match(COMPLETED_AT_REGEX);
+        if (cm && cm[1]) {
+          const parsedCt = new Date(cm[1]).getTime();
+          if (Number.isFinite(parsedCt) && parsedCt > sentMs) sentMs = parsedCt;
+        }
+        if (isSubagentTranscript) {
+          repliedInCycle = true;
+          bgTaskStartedAfterReply = false;
+        } else if (sentMs > (parentIndex.dispatchesBySubId.get(rec) || 0)) {
+          parentIndex.dispatchesBySubId.set(rec, sentMs);
+        }
+      }
+
+      const genericStatusUpper = String(item.status || '').toUpperCase();
+      if (genericStatusUpper === 'CANCELED' || genericStatusUpper === 'CANCELLED') {
+        cycleState = 'CANCELED_HALTED';
+        continue;
+      }
 
       // 捕获异步后台任务启动（如编译、自动化测试、长耗时脚本、run_workflow）
       const bgMatch = textContent.match(BG_TASK_START_REGEX);
@@ -541,6 +645,37 @@ function parseTranscriptFromDisk(logPath, stat, conversationsDir = CONVERSATIONS
       pendingWorkflowCall = null;
       pendingBatchRemaining = toolCalls.length;
       const hasInvokeCall = toolCalls.some((tc) => tc?.name === 'invoke_subagent');
+      const hasDshSpawnCall = toolCalls.some((tc) => {
+        if (!tc?.name) return false;
+        if (tc.name === 'dsh_spawn' || /(?:^|[:_./-])dsh_spawn$/i.test(tc.name)) return true;
+        if (tc.name === 'call_mcp_tool') {
+          const tcArgs = safeParseArgs(tc.args);
+          return cleanStr(tcArgs.ToolName || tcArgs.toolName) === 'dsh_spawn';
+        }
+        return false;
+      });
+      if (hasDshSpawnCall) {
+        const dshSpawnCount = toolCalls.length;
+        for (let j = i + 1; j < Math.min(items.length, i + 2 + dshSpawnCount * 2); j++) {
+          if (items[j]?.type === 'PLANNER_RESPONSE') break;
+          if (items[j]?.status === 'ERROR') continue;
+          const outText = typeof items[j]?.content === 'string' ? items[j].content : '';
+          if (!outText.includes('"task_id"')) continue;
+          DSH_TASK_ID_REGEX.lastIndex = 0;
+          let m;
+          while ((m = DSH_TASK_ID_REGEX.exec(outText)) !== null) {
+            const tid = m[1];
+            const prev = parentIndex.dshWorkers.get(tid);
+            if (!prev) {
+              parentIndex.dshWorkers.set(tid, {
+                taskId: tid,
+                spawnStepIndex: item.step_index || 0,
+                spawnTimeMs: itemTimeMs || stat.mtimeMs,
+              });
+            }
+          }
+        }
+      }
       const stepReturnedUuids = [];
       if (hasInvokeCall) {
         const invokeCount = toolCalls.filter((tc) => tc?.name === 'invoke_subagent').length;
@@ -613,31 +748,33 @@ function parseTranscriptFromDisk(logPath, stat, conversationsDir = CONVERSATIONS
           }
         } else if (tc.name === 'manage_subagents') {
           const action = String(args.Action || args.action || '').toLowerCase();
+          const killTimeMs = resolveToolBatchFinishMs(i, toolCalls.length, itemTimeMs);
           if (action === 'kill_all') {
             waitingForChildSubagent = false;
-            if (itemTimeMs > parentIndex.globalKillTimeMs) {
-              parentIndex.globalKillTimeMs = itemTimeMs || stat.mtimeMs;
+            if (killTimeMs > parentIndex.globalKillTimeMs) {
+              parentIndex.globalKillTimeMs = killTimeMs;
             }
           } else if (action === 'kill') {
             const idsRaw = args.ConversationIds || args.conversationIds || args.ConversationId || args.conversationId || [];
             const idsStr = JSON.stringify(idsRaw);
             const killedUuids = idsStr.match(UUID_REGEX_GLOBAL) || [];
             for (const kid of killedUuids) {
-              if (itemTimeMs > (parentIndex.killsBySubId.get(kid) || 0)) {
-                parentIndex.killsBySubId.set(kid, itemTimeMs || stat.mtimeMs);
+              if (killTimeMs > (parentIndex.killsBySubId.get(kid) || 0)) {
+                parentIndex.killsBySubId.set(kid, killTimeMs);
               }
             }
           }
         } else if (tc.name === 'manage_task') {
           const action = String(args.Action || args.action || '').toLowerCase();
           if (action === 'kill') {
+            const killTimeMs = resolveToolBatchFinishMs(i, toolCalls.length, itemTimeMs);
             const tid = String(args.TaskId || args.taskId || '').trim();
             if (tid) {
               activeBgTasks.delete(tid);
               const uuids = tid.match(UUID_REGEX_GLOBAL) || [];
               for (const u of uuids) {
-                if (u !== convId && itemTimeMs > (parentIndex.killsBySubId.get(u) || 0)) {
-                  parentIndex.killsBySubId.set(u, itemTimeMs || stat.mtimeMs);
+                if (u !== convId && killTimeMs > (parentIndex.killsBySubId.get(u) || 0)) {
+                  parentIndex.killsBySubId.set(u, killTimeMs);
                 }
               }
             }
@@ -666,12 +803,23 @@ function parseTranscriptFromDisk(logPath, stat, conversationsDir = CONVERSATIONS
             } else {
               parentIndex.swarmModelsByName.set(mName, mModel);
             }
+          } else if (action === 'kill' && mName) {
+            const killTimeMs = resolveToolBatchFinishMs(i, toolCalls.length, itemTimeMs);
+            if (killTimeMs > (parentIndex.swarmKillsByName.get(mName) || 0)) {
+              parentIndex.swarmKillsByName.set(mName, killTimeMs);
+            }
           }
         }
       }
 
-      // 更新子代理步骤结束时的周期状态
-      if (toolCalls.length > 0) {
+      // 更新子代理步骤结束时的周期状态（优先识别被取消或异常中断的 PLANNER_RESPONSE）
+      const plannerStatusUpper = String(item.status || '').toUpperCase();
+      if (plannerStatusUpper === 'CANCELED' || plannerStatusUpper === 'CANCELLED') {
+        cycleState = 'CANCELED_HALTED';
+      } else if (plannerStatusUpper === 'ERROR' || plannerStatusUpper === 'FAILED' || plannerStatusUpper === 'INVALID') {
+        cycleState = 'ERROR_HALTED';
+        if (!errorMessage) errorMessage = textContent.trim().slice(0, 120);
+      } else if (toolCalls.length > 0) {
         cycleState = 'EXECUTING_TOOLS';
       } else if (repliedInCycle && !bgTaskStartedAfterReply) {
         cycleState = 'TURN_CONCLUDED';
@@ -895,6 +1043,7 @@ function parseTranscriptFromDisk(logPath, stat, conversationsDir = CONVERSATIONS
     spawnTimeMs: firstItem?.created_at ? new Date(firstItem.created_at).getTime() : stat.birthtimeMs,
     cycleStartTimeMs,
     lastStepTimeMs,
+    lastStepIndex,
     cycleState,
     repliedInCycle,
     finishedByTool,

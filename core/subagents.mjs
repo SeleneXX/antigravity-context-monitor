@@ -4,11 +4,14 @@ import { BRAIN_DIR, DEFAULT_MAX_WINDOW } from './constants.mjs';
 import {
   detectConversationModel,
   formatSubagentModelInfo,
+  normalizeCanonicalModel,
   readConversationDbModel,
+  readConversationDbLatestStep,
   readWorkflowSubagentsFromDb,
   classifyCacheHit,
 } from './models.mjs';
 import { parseTranscript, extractWorkflowAgentsFromText } from './transcript.mjs';
+import { readDshWorkersForConversation, clearDshWorkerCache } from './dsh-workers.mjs';
 
 const UUID_REGEX_GLOBAL = /[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/gi;
 
@@ -17,6 +20,7 @@ const fullInvokeCache = new Map();
 
 export function clearSubagentCache() {
   fullInvokeCache.clear();
+  clearDshWorkerCache();
 }
 
 /**
@@ -50,14 +54,18 @@ export function readSwarmContext(mainConvId) {
     for (const [memberName, m] of Object.entries(membersObj)) {
       if (!m || typeof m !== 'object') continue;
       const cid = m.conversation_id || '';
+      const phaseUpper = String(m.phase || '').toUpperCase();
+      const desiredUpper = String(m.desired_state || '').toUpperCase();
       const meta = {
         memberName,
         conversationId: cid,
         swarmRole: m.role || (memberName === 'coordinator' ? 'coordinator' : 'worker'),
         model: m.model || m.applied_model || m.desired_model || '',
         workspaceMode: m.workspace_mode || 'inherit',
-        killed: Boolean(m.killed),
+        killed: Boolean(m.killed) || phaseUpper === 'KILLED' || desiredUpper === 'KILLED',
+        stopped: Boolean(m.stopped) || phaseUpper === 'STOPPED' || desiredUpper === 'STOPPED',
         phase: m.phase || '',
+        desiredState: m.desired_state || '',
         wakeMode: m.wake_mode || '',
         mtimeMs: stat.mtimeMs,
       };
@@ -192,31 +200,53 @@ function getFullInvokeCalls(convId, force = false) {
 }
 
 /**
- * 结合时序状态机、后台任务日志活跃度、父会话调度记录与描述符状态，给出无闪烁的精准状态
+ * 结合时序状态机、SQLite 实时最新步状态、后台任务日志活跃度、父会话调度/错误/空闲通知与描述符状态，给出无滞后且无闪烁的精准状态
  */
 export function evaluateSubagentLiveStatus({
   subId,
   descriptor,
   subStats,
   parentIndex,
+  dbLatestStep = null,
 }) {
   const now = Date.now();
-  const swarmKilled = Boolean(descriptor?.swarmMeta?.killed);
+  const swarmMeta = descriptor?.swarmMeta || null;
+  const swarmKilled = Boolean(swarmMeta?.killed);
+  const swarmStopped = Boolean(swarmMeta?.stopped);
+  const swarmPhaseUpper = String(swarmMeta?.phase || '').toUpperCase();
   const workflowMeta = descriptor?.workflowMeta || null;
   const wfStatus = String(workflowMeta?.wfStatus || '').toLowerCase();
   const wfFailed = wfStatus === 'failed' || wfStatus === 'error' || wfStatus === 'cancelled' || wfStatus === 'canceled' || wfStatus === 'timeout';
   const descriptorKilled = descriptor?.state === 'SUBAGENT_STATE_KILLED' || swarmKilled;
   const parentDispatchMs = parentIndex?.dispatchesBySubId?.get(subId) || 0;
   const parentReplyMs = parentIndex?.repliesBySubId?.get(subId) || 0;
+  const parentIdleMs = parentIndex?.idlesBySubId?.get(subId) || 0;
+  const parentError = parentIndex?.errorsBySubId?.get(subId) || null;
+  const parentErrorMs = parentError?.timeMs || 0;
+  const swarmKillMs = swarmMeta?.memberName ? parentIndex?.swarmKillsByName?.get(swarmMeta.memberName) || 0 : 0;
   const parentKillMs = Math.max(
     parentIndex?.killsBySubId?.get(subId) || 0,
+    swarmKillMs,
     parentIndex?.globalKillTimeMs || 0
   );
 
+  const formatErrorDetail = (msg) => {
+    const lower = String(msg || '').toLowerCase();
+    if (lower.includes('quota') || lower.includes('resource_exhausted')) return '配额耗尽中止';
+    if (lower.includes('404') || lower.includes('not_found')) return '404 异常中止';
+    return '异常中止';
+  };
+
   // 情况 1：子代理已被创建，但 transcript.jsonl 尚未刷盘落盘（刚被 invoke_subagent / run_workflow 唤起的前几秒）
   if (!subStats || !subStats._lifecycle) {
-    if (descriptorKilled) {
-      return { status: 'STOPPED', statusDetail: swarmKilled ? '已移除' : '已终止' };
+    if (descriptorKilled || swarmStopped) {
+      return { status: 'STOPPED', statusDetail: swarmKilled ? '已移除' : swarmStopped ? '已停止' : '已终止' };
+    }
+    if (dbLatestStep?.isCanceled) {
+      return { status: 'STOPPED', statusDetail: '已中止' };
+    }
+    if (parentErrorMs > 0 || dbLatestStep?.isError) {
+      return { status: 'STOPPED', statusDetail: formatErrorDetail(parentError?.message || dbLatestStep?.errorText) };
     }
     if (wfFailed) {
       const detail = wfStatus === 'timeout' ? '执行超时' : wfStatus.startsWith('cancel') ? '已取消' : '执行失败';
@@ -238,22 +268,62 @@ export function evaluateSubagentLiveStatus({
   }
 
   const lc = subStats._lifecycle;
+  const logLastIdx = lc.lastStepIndex || 0;
   const logMtimeMs = subStats._logMtimeMs || lc.lastStepTimeMs || 0;
-  const lastActivityMs = Math.max(lc.lastStepTimeMs || 0, logMtimeMs);
+
+  // SQLite 实时最新步状态（弥补新版 AGY transcript.jsonl 延迟刷盘及不写 step_type=17 错误步的盲区）
+  const dbIsNewerOrSame = Boolean(dbLatestStep && dbLatestStep.idx >= logLastIdx);
+  const dbCanceled = Boolean(dbIsNewerOrSame && dbLatestStep.isCanceled);
+  const dbError = Boolean(dbIsNewerOrSame && dbLatestStep.isError);
+  const dbActiveRunning = Boolean(
+    dbLatestStep &&
+    dbLatestStep.idx > logLastIdx &&
+    dbLatestStep.isRunning &&
+    (!dbLatestStep.dbMtimeMs || now - dbLatestStep.dbMtimeMs < 10 * 60 * 1000)
+  );
+  const lastActivityMs = Math.max(
+    lc.lastStepTimeMs || 0,
+    logMtimeMs,
+    dbActiveRunning && dbLatestStep?.dbMtimeMs ? dbLatestStep.dbMtimeMs : 0
+  );
 
   // 情况 2：父会话刚刚向该子代理追加发送了新指令（send_message），消息尚在投递或模型正在预填充
+  const hasErrorAfterDispatch = parentErrorMs >= parentDispatchMs && parentErrorMs > 0;
+  const hasKillAfterDispatch = parentKillMs >= parentDispatchMs && parentKillMs > 0;
   if (
     parentDispatchMs > (lc.lastStepTimeMs || 0) &&
     now - parentDispatchMs < 180_000 &&
-    parentKillMs < parentDispatchMs &&
-    !descriptorKilled
+    !hasKillAfterDispatch &&
+    !hasErrorAfterDispatch &&
+    !descriptorKilled &&
+    !swarmStopped &&
+    !dbCanceled &&
+    !dbError
   ) {
     return { status: 'RUNNING', statusDetail: '处理新指令' };
   }
 
-  // 情况 3：当前执行周期已完整收尾且已向父代理交付汇报（含 workflow finish 工具自然收尾，免疫后续清理通知）
-  const hasRepliedInCurrentCycle = lc.repliedInCycle || lc.finishedByTool || parentReplyMs >= lc.cycleStartTimeMs;
-  if (lc.cycleState === 'TURN_CONCLUDED' && hasRepliedInCurrentCycle) {
+  // 情况 3：当前执行周期已完整收尾且已向父代理交付汇报（含 workflow finish 工具自然收尾、AGY gone idle 通知，免疫后续清理）
+  const hasIdleInCurrentCycle =
+    parentIdleMs >= (lc.cycleStartTimeMs || 0) &&
+    parentIdleMs > 0 &&
+    parentDispatchMs <= parentIdleMs;
+  const hasRepliedInCurrentCycle =
+    lc.repliedInCycle ||
+    lc.finishedByTool ||
+    hasIdleInCurrentCycle ||
+    parentReplyMs >= (lc.cycleStartTimeMs || 0);
+  if (lc.cycleState === 'TURN_CONCLUDED' && hasRepliedInCurrentCycle && !dbActiveRunning) {
+    return { status: 'DONE', statusDetail: '已完成' };
+  }
+  if (
+    hasIdleInCurrentCycle &&
+    !dbActiveRunning &&
+    !dbCanceled &&
+    !dbError &&
+    lc.cycleState !== 'CANCELED_HALTED' &&
+    lc.cycleState !== 'ERROR_HALTED'
+  ) {
     return { status: 'DONE', statusDetail: '已完成' };
   }
   if (wfStatus === 'done' && !wfFailed) {
@@ -263,32 +333,65 @@ export function evaluateSubagentLiveStatus({
     const detail = wfStatus === 'timeout' ? '执行超时' : wfStatus.startsWith('cancel') ? '已取消' : '执行失败';
     return { status: 'STOPPED', statusDetail: detail };
   }
-  if (hasRepliedInCurrentCycle && lc.cycleState === 'AWAITING_MODEL' && now - lastActivityMs >= 15_000) {
+  // 子代理发完 send_message 且进入 GENERIC:DONE 后若无新推理步，缩短过渡等待（有 DB 校验 3s，否则 10s）
+  const postReplyGraceMs = dbLatestStep ? 3_000 : 10_000;
+  if (
+    hasRepliedInCurrentCycle &&
+    lc.cycleState === 'AWAITING_MODEL' &&
+    !dbActiveRunning &&
+    now - lastActivityMs >= postReplyGraceMs
+  ) {
     return { status: 'DONE', statusDetail: '已完成' };
   }
 
-  // 情况 4：在未完成本轮汇报前被显式 kill 或被服务重启中断
-  const killedDuringActiveRun =
-    descriptorKilled ||
-    lc.interruptedByRestart ||
-    (parentKillMs >= lc.spawnTimeMs && parentKillMs >= (lc.lastStepTimeMs || 0));
-
-  if (killedDuringActiveRun) {
-    // 若在重启/清理发生前早已自然结束发言超过 10 秒，保留其 DONE 状态而非误标 STOPPED
-    if (lc.cycleState === 'TURN_CONCLUDED' && parentKillMs > (lc.lastStepTimeMs || 0) + 10_000 && !descriptorKilled) {
-      return { status: 'DONE', statusDetail: '已完成' };
-    }
+  // 情况 4：被显式 kill、取消（CANCELED）、异常报错（含 SQLite step_type=17 / 父会话 system 错误通知）或重启中断
+  if (lc.cycleState === 'CANCELED_HALTED' || dbCanceled) {
     return { status: 'STOPPED', statusDetail: swarmKilled ? '已移除' : '已中止' };
   }
 
-  // 情况 4.5：遇到不可恢复的运行错误（如模型配额耗尽、服务异常中断）
-  if (lc.cycleState === 'ERROR_HALTED') {
-    const errLower = String(lc.errorMessage || '').toLowerCase();
-    return { status: 'STOPPED', statusDetail: errLower.includes('quota') ? '配额耗尽中止' : '异常中止' };
+  const parentErrorInCycle =
+    parentErrorMs > 0 &&
+    parentErrorMs >= Math.max(lc.cycleStartTimeMs || 0, parentDispatchMs || 0);
+  if (parentErrorInCycle) {
+    return { status: 'STOPPED', statusDetail: formatErrorDetail(parentError?.message) };
   }
 
-  // 情况 4.8：Swarm Worker 调用 swarm_wait 完成本轮并在共享看板待命，等待下一条 @mention 唤醒
-  if (lc.cycleState === 'WAITING_BOARD') {
+  if (lc.cycleState === 'ERROR_HALTED' || dbError) {
+    return { status: 'STOPPED', statusDetail: formatErrorDetail(lc.errorMessage || dbLatestStep?.errorText) };
+  }
+
+  // 兼容 manage_subagents(kill) 时间戳与子代理末尾落盘之间存在数秒时间差（kill 后无新 dispatch 即视为已终止）
+  const killedAfterSpawn =
+    parentKillMs > 0 &&
+    parentDispatchMs <= parentKillMs &&
+    parentKillMs >= (lc.spawnTimeMs || 0) &&
+    (parentKillMs + 30_000 >= (lc.lastStepTimeMs || 0) || parentKillMs >= (lc.cycleStartTimeMs || 0));
+
+  const killedDuringActiveRun =
+    descriptorKilled ||
+    swarmStopped ||
+    lc.interruptedByRestart ||
+    killedAfterSpawn;
+
+  if (killedDuringActiveRun) {
+    // 若在重启/清理发生前早已自然结束发言超过 10 秒，保留其 DONE 状态而非误标 STOPPED
+    if (
+      lc.cycleState === 'TURN_CONCLUDED' &&
+      parentKillMs > (lc.lastStepTimeMs || 0) + 10_000 &&
+      !descriptorKilled &&
+      !swarmStopped
+    ) {
+      return { status: 'DONE', statusDetail: '已完成' };
+    }
+    return { status: 'STOPPED', statusDetail: swarmKilled ? '已移除' : swarmStopped ? '已停止' : '已中止' };
+  }
+
+  // 情况 4.8：Swarm Worker 调用 swarm_wait 或 members.json 已切入 WAITING/mentions 待命态，等待下一条 @mention 唤醒
+  if (
+    lc.cycleState === 'WAITING_BOARD' ||
+    swarmPhaseUpper === 'WAITING' ||
+    (swarmMeta?.wakeMode === 'mentions' && lc.cycleState === 'AWAITING_MODEL' && !dbActiveRunning)
+  ) {
     return { status: 'WAITING', statusDetail: '看板待命' };
   }
 
@@ -323,6 +426,7 @@ export function evaluateSubagentLiveStatus({
 
   // 情况 7：正处于工具同步执行、上下文自动压缩恢复或深度思考解码中
   if (
+    dbActiveRunning ||
     lc.cycleState === 'COMPACTING' ||
     lc.cycleState === 'EXECUTING_TOOLS' ||
     lc.cycleState === 'AWAITING_MODEL' ||
@@ -330,6 +434,12 @@ export function evaluateSubagentLiveStatus({
   ) {
     // 深度思考模型与上下文压缩预填充耗时较长，给予 10 分钟活跃窗口避免中途闪断为 STOPPED
     if (now - lastActivityMs < 10 * 60 * 1000) {
+      if (dbActiveRunning) {
+        return {
+          status: 'RUNNING',
+          statusDetail: dbLatestStep.isGenerating ? '模型推理中' : '执行工具中',
+        };
+      }
       const detailMap = {
         COMPACTING: '上下文压缩中',
         EXECUTING_TOOLS: '执行工具中',
@@ -343,7 +453,7 @@ export function evaluateSubagentLiveStatus({
 
   // 情况 8：模型无后续工具调用自然结束发言（即使未显式调用 send_message）
   if (lc.cycleState === 'TURN_CONCLUDED') {
-    if (now - lastActivityMs < 5_000) {
+    if (now - lastActivityMs < 3_000) {
       return { status: 'RUNNING', statusDetail: '收尾中' };
     }
     return { status: 'DONE', statusDetail: '已完成' };
@@ -411,10 +521,15 @@ function resolveSubagentMetadata({
     }
   }
 
-  // 查询 SQLite 会话库中的实际推理模型展示名（同时覆盖 invoke_subagent、Workflow 与 Swarm Worker）
+  // 查询 SQLite 会话库中的实际推理模型展示名，缺失时回退 transcript 中的 PLANNER_RESPONSE.model
   const dbModelInfo = readConversationDbModel(subId);
-  const resolvedDisplayName = dbModelInfo?.displayName || '';
   const plannerModelFallback = subStats?._latestPlannerModelId || '';
+  const plannerFallbackDisplay = plannerModelFallback
+    ? normalizeCanonicalModel(plannerModelFallback, '').displayName
+    : '';
+  const resolvedDisplayName =
+    dbModelInfo?.displayName ||
+    (plannerFallbackDisplay && plannerFallbackDisplay !== 'Unknown Model' ? plannerFallbackDisplay : '');
 
   // browser 子代理未显式传模型时平台默认使用 flash；Swarm / Workflow 节点优先直接使用真实运行模型而非误标 inherit
   if (!rawModel) {
@@ -542,8 +657,42 @@ export function getSubagentsForConversation(mainConvId, mainStats, { maxWindowOv
   }
 
   const result = [];
+  const nativeCardById = new Map();
+  const subagentSources = [];
+
+  // 递归收集某个 AGY 子代理及其下级子代理（最多向下 2 层）的 dsh_spawn 线索，挂靠到该可见子代理名下
+  const collectNestedDshHints = (subStats, baseSpawnStep, depth = 0, visited = new Set()) => {
+    const collected = new Map();
+    const pIdx = subStats?._parentIndex;
+    if (!pIdx) return collected;
+    if (pIdx.dshWorkers instanceof Map) {
+      for (const [tid, h] of pIdx.dshWorkers.entries()) {
+        collected.set(tid, {
+          ...h,
+          spawnStepIndex: h?.spawnStepIndex || baseSpawnStep || 0,
+        });
+      }
+    }
+    if (depth < 2 && pIdx.discoveredSubIds instanceof Map) {
+      for (const childId of pIdx.discoveredSubIds.keys()) {
+        if (!childId || childId === mainConvId || subagentsMap.has(childId) || visited.has(childId)) continue;
+        visited.add(childId);
+        const childLog = path.join(BRAIN_DIR, childId, '.system_generated', 'logs', 'transcript.jsonl');
+        if (!fs.existsSync(childLog)) continue;
+        const childStats = parseTranscript(childLog, { maxWindowOverride, force });
+        if (!childStats?._lifecycle?.isSubagentTranscript) continue;
+        const childMap = collectNestedDshHints(childStats, baseSpawnStep, depth + 1, visited);
+        for (const [tid, h] of childMap.entries()) {
+          if (!collected.has(tid)) collected.set(tid, h);
+        }
+      }
+    }
+    return collected;
+  };
+
   for (const [subId, desc] of subagentsMap.entries()) {
     const subLog = path.join(BRAIN_DIR, subId, '.system_generated', 'logs', 'transcript.jsonl');
+    const dbLatestStep = readConversationDbLatestStep(subId, { useCache: !force });
 
     if (!fs.existsSync(subLog)) {
       // 仅对权威描述符刚创建但日志尚未落盘的新生子代理展示初始化态
@@ -553,6 +702,7 @@ export function getSubagentsForConversation(mainConvId, mainStats, { maxWindowOv
         descriptor: desc,
         subStats: null,
         parentIndex,
+        dbLatestStep,
       });
       if (live.status !== 'RUNNING') continue;
 
@@ -565,7 +715,7 @@ export function getSubagentsForConversation(mainConvId, mainStats, { maxWindowOv
         parentIndex,
         force,
       });
-      result.push({
+      const initCard = {
         id: subId,
         role: resolved.role,
         typeName: resolved.typeName,
@@ -607,6 +757,15 @@ export function getSubagentsForConversation(mainConvId, mainStats, { maxWindowOv
         sessionCacheTokens: 0,
         sessionTotalTokens: 0,
         compactions: { count: 0, totalReclaimedTokens: 0, lastCompaction: null },
+        childDshWorkers: [],
+      };
+      result.push(initCard);
+      nativeCardById.set(subId, initCard);
+      subagentSources.push({
+        subId,
+        role: resolved.role,
+        spawnStepIndex: desc.spawnStepIndex || 0,
+        dshWorkers: new Map(),
       });
       continue;
     }
@@ -626,6 +785,7 @@ export function getSubagentsForConversation(mainConvId, mainStats, { maxWindowOv
       descriptor: desc,
       subStats,
       parentIndex,
+      dbLatestStep,
     });
     const resolved = resolveSubagentMetadata({
       subId,
@@ -637,7 +797,7 @@ export function getSubagentsForConversation(mainConvId, mainStats, { maxWindowOv
       force,
     });
 
-    result.push({
+    const card = {
       id: subId,
       role: resolved.role,
       typeName: resolved.typeName,
@@ -681,16 +841,66 @@ export function getSubagentsForConversation(mainConvId, mainStats, { maxWindowOv
       sessionCacheTokens: subStats.sessionCacheTokens,
       sessionTotalTokens: subStats.sessionTotalTokens,
       compactions: subStats.compactions,
+      childDshWorkers: [],
+    };
+    result.push(card);
+    nativeCardById.set(subId, card);
+
+    const nestedDsh = collectNestedDshHints(subStats, desc.spawnStepIndex || 0, 0, new Set([subId]));
+    subagentSources.push({
+      subId,
+      role: resolved.role,
+      spawnStepIndex: desc.spawnStepIndex || 0,
+      dshWorkers: nestedDsh,
     });
   }
 
-  // 二级排序：RUNNING 置顶，其次 WAITING（看板待命），再次 DONE，最后 STOPPED；同级内保持创建步序稳定不跳动
+  const getStatusPriority = (s) => (s === 'RUNNING' ? 0 : s === 'WAITING' ? 1 : s === 'DONE' ? 2 : 3);
+
+  // 追加本会话及其下属 AGY Subagents 唤起的全部 DSH Worker：
+  // 由 Subagent 唤起的挂载到对应父卡片 childDshWorkers 下形成层级；主会话直接唤起的展示在顶层
+  try {
+    const dshWorkers = readDshWorkersForConversation(parentIndex, {
+      force,
+      mainConvId,
+      subagentSources,
+    });
+    for (const dw of dshWorkers) {
+      const parentCard = dw.parentSubagentId ? nativeCardById.get(dw.parentSubagentId) : null;
+      if (parentCard) {
+        parentCard.childDshWorkers.push(dw);
+      } else {
+        result.push(dw);
+      }
+    }
+  } catch {}
+
+  for (const card of nativeCardById.values()) {
+    if (card.childDshWorkers.length > 1) {
+      card.childDshWorkers.sort((a, b) => {
+        const pDiff = getStatusPriority(a.status) - getStatusPriority(b.status);
+        if (pDiff !== 0) return pDiff;
+        if ((a.spawnStepIndex || 0) !== (b.spawnStepIndex || 0)) {
+          return (a.spawnStepIndex || 0) - (b.spawnStepIndex || 0);
+        }
+        return (a.spawnTimeMs || 0) - (b.spawnTimeMs || 0);
+      });
+    }
+  }
+
+  // 二级排序：RUNNING 置顶，其次包含运行中子 DSH 的父卡片与 WAITING（看板待命），再次 DONE，最后 STOPPED；同级内保持创建步序稳定不跳动
+  const getEffectivePriority = (item) => {
+    const base = getStatusPriority(item.status);
+    if (base > 0 && Array.isArray(item.childDshWorkers) && item.childDshWorkers.some((c) => c.status === 'RUNNING')) {
+      return 0.5;
+    }
+    return base;
+  };
   result.forEach((item, idx) => {
     item._order = idx;
   });
   result.sort((a, b) => {
-    const getPriority = (s) => (s === 'RUNNING' ? 0 : s === 'WAITING' ? 1 : s === 'DONE' ? 2 : 3);
-    const pDiff = getPriority(a.status) - getPriority(b.status);
+    const pDiff = getEffectivePriority(a) - getEffectivePriority(b);
     if (pDiff !== 0) return pDiff;
     if ((a.spawnStepIndex || 0) !== (b.spawnStepIndex || 0)) {
       return (a.spawnStepIndex || 0) - (b.spawnStepIndex || 0);

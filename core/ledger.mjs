@@ -24,7 +24,8 @@ import {
 
 const SETTINGS_FILE = path.join(MONITOR_DATA_DIR, 'profile_settings.json');
 const LEDGER_CACHE_FILE = path.join(MONITOR_DATA_DIR, 'ledger_cache_v1.json');
-const CACHE_SCHEMA_VERSION = 4;
+// v5: 规范化 Neon/Hydrogen 思考档位键与 tiered 别名，触发增量账本重算
+const CACHE_SCHEMA_VERSION = 5;
 const MAX_SPEED_SAMPLES_PER_CONV = 60;
 const MAX_SPEED_SAMPLES_PER_MODEL = 200;
 const MEMORY_TTL_MS = 3000;
@@ -157,7 +158,8 @@ function getSafeStat(filePath) {
 }
 
 /**
- * 扫描单个来源（desktop / cli）下的全部会话文件及元信息签名
+ * 扫描单个来源（desktop / cli）下的全部 AGY 原生会话文件及元信息签名
+ * 严格隔离外部 DSH Worker（~/.dsh / plugin_data/dsh-workers），绝不将 DeepSeek Token 混入个人账本与热力图
  */
 function discoverSourceConversations(source, brainDir, conversationsDir) {
   const itemsByConv = new Map();

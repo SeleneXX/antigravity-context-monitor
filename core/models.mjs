@@ -133,9 +133,14 @@ export function computeMedian(values) {
   return clean.length % 2 === 1 ? clean[mid] : (clean[mid - 1] + clean[mid]) / 2;
 }
 
-const DISPLAY_NAME_TO_CANONICAL_ID = new Map(
-  Object.entries(SWARM_MODEL_DISPLAY_NAMES).map(([k, v]) => [v.toLowerCase(), k])
-);
+const DISPLAY_NAME_TO_CANONICAL_ID = new Map();
+for (const [k, v] of Object.entries(SWARM_MODEL_DISPLAY_NAMES)) {
+  const dispKey = v.toLowerCase();
+  // 同展示名优先保留简洁标准键（如 gemini-4-hydrogen-high 优先于 tiered 别名）
+  if (!DISPLAY_NAME_TO_CANONICAL_ID.has(dispKey)) {
+    DISPLAY_NAME_TO_CANONICAL_ID.set(dispKey, k);
+  }
+}
 
 function formatReadableModelId(modelKey) {
   if (!modelKey || modelKey === 'unknown') return 'Unknown Model';
@@ -180,9 +185,18 @@ export function normalizeCanonicalModel(rawModelId = '', rawDisplayName = '') {
     modelKey = 'unknown';
   }
 
-  // 若已知展示名反查到的标准键可用且 idClean 只是展示名格式，优先统一到标准键
-  if (!SWARM_MODEL_DISPLAY_NAMES[modelKey] && dispLower && DISPLAY_NAME_TO_CANONICAL_ID.has(dispLower)) {
-    modelKey = DISPLAY_NAME_TO_CANONICAL_ID.get(dispLower);
+  // 利用展示名反查统一标准键：补全裸 modelId 缺失的思考档位（如 gemini-4-neon -> gemini-4-neon-high），并合并同展示名别名（如 tiered）
+  const effectiveDispLower = (dispClean || SWARM_MODEL_DISPLAY_NAMES[modelKey] || '').toLowerCase();
+  if (effectiveDispLower && DISPLAY_NAME_TO_CANONICAL_ID.has(effectiveDispLower)) {
+    const mappedKey = DISPLAY_NAME_TO_CANONICAL_ID.get(effectiveDispLower);
+    const mappedForRaw = (SWARM_MODEL_DISPLAY_NAMES[modelKey] || '').toLowerCase();
+    if (
+      !SWARM_MODEL_DISPLAY_NAMES[modelKey] ||
+      mappedKey.startsWith(`${modelKey}-`) ||
+      mappedForRaw === effectiveDispLower
+    ) {
+      modelKey = mappedKey;
+    }
   }
 
   const displayName =
@@ -207,8 +221,10 @@ let cachedCliModelTime = 0;
 const genMetaCache = new Map(); // `${dir}|${convId}` -> { sig, info }
 const parentMetaCache = new Map(); // `${dir}|${convId}` -> { sig, info }
 const workflowStepsCache = new Map(); // `${dir}|${convId}` -> { sig, agents }
+const latestStepCache = new Map(); // `${dir}|${convId}` -> { sig, step }
 const MAX_GEN_META_CACHE = 80;
 const MAX_PARENT_META_CACHE = 400;
+const MAX_LATEST_STEP_CACHE = 160;
 const UUID_EXACT_REGEX = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 
 export function clearModelCache() {
@@ -217,6 +233,7 @@ export function clearModelCache() {
   genMetaCache.clear();
   parentMetaCache.clear();
   workflowStepsCache.clear();
+  latestStepCache.clear();
 }
 
 function readVarint(buf, offset) {
@@ -491,15 +508,125 @@ export function getConversationDbSignature(convId, conversationsDir = CONVERSATI
   try {
     const dbStat = fs.statSync(dbPath);
     let walSig = '0:0';
+    let shmSig = '0:0';
     const walPath = `${dbPath}-wal`;
     if (fs.existsSync(walPath)) {
       const walStat = fs.statSync(walPath);
       walSig = `${walStat.mtimeMs}:${walStat.size}`;
     }
-    return `${dbStat.mtimeMs}:${dbStat.size}|${walSig}`;
+    const shmPath = `${dbPath}-shm`;
+    if (fs.existsSync(shmPath)) {
+      const shmStat = fs.statSync(shmPath);
+      shmSig = `${shmStat.mtimeMs}:${shmStat.size}`;
+    }
+    return `${dbStat.mtimeMs}:${dbStat.size}|${walSig}|${shmSig}`;
   } catch {
     return '';
   }
+}
+
+/**
+ * 提取 SQLite ERROR_MESSAGE (step_type=17) payload 中的可读错误摘要，用于精准识别 404 / quota 等异常中止
+ */
+function extractReadableDbErrorSummary(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length === 0) return '';
+  try {
+    const ascii = buf.toString('utf8').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+/g, ' ');
+    const specific = ascii.match(
+      /(?:NOT_FOUND \(code \d+\)[^\n]{0,120}|RESOURCE_EXHAUSTED[^\n]{0,120}|quota[^\n]{0,100}|HTTP \d{3}[^\n]{0,80})/i
+    );
+    if (specific && specific[0]) {
+      return specific[0].replace(/\s+/g, ' ').trim().slice(0, 140);
+    }
+    const generic = ascii.match(/Agent execution terminated due to error\.?/i);
+    if (generic && generic[0]) {
+      return generic[0].trim();
+    }
+  } catch {}
+  return '';
+}
+
+/**
+ * 只读读取会话 SQLite steps 表最新一步状态，弥补新版 AGY transcript.jsonl 延迟刷盘及不落盘 step_type=17 错误步的盲区
+ * step_type: 15=PLANNER_RESPONSE, 17=ERROR_MESSAGE, 23=CHECKPOINT, 101=SYSTEM_MESSAGE, 132=GENERIC
+ * status:    1=PENDING/RUNNING, 3=DONE, 4=INVALID, 6=CANCELED, 7=ERROR, 8=GENERATING
+ */
+export function readConversationDbLatestStep(
+  convId,
+  { conversationsDir = CONVERSATIONS_DIR, useCache = true } = {}
+) {
+  if (!DatabaseSync || !convId || !conversationsDir) return null;
+  const dbPath = path.join(conversationsDir, `${convId}.db`);
+  const sig = getConversationDbSignature(convId, conversationsDir);
+  if (!sig) return null;
+
+  const cacheKey = `${conversationsDir}|${convId}`;
+  if (useCache) {
+    const cached = latestStepCache.get(cacheKey);
+    if (cached && cached.sig === sig) {
+      return cached.step;
+    }
+  }
+
+  let db = null;
+  let step = null;
+  try {
+    let dbMtimeMs = 0;
+    try {
+      dbMtimeMs = fs.statSync(dbPath).mtimeMs;
+      const walPath = `${dbPath}-wal`;
+      if (fs.existsSync(walPath)) {
+        dbMtimeMs = Math.max(dbMtimeMs, fs.statSync(walPath).mtimeMs);
+      }
+    } catch {}
+
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const row = db
+      .prepare(
+        'SELECT idx, step_type, status, CASE WHEN step_type = 17 THEN step_payload ELSE NULL END AS err_payload FROM steps ORDER BY idx DESC LIMIT 1'
+      )
+      .get();
+    if (row) {
+      const idx = Number(row.idx ?? -1);
+      const stepType = Number(row.step_type ?? 0);
+      const status = Number(row.status ?? 0);
+      const errBuf = row.err_payload
+        ? Buffer.isBuffer(row.err_payload)
+          ? row.err_payload
+          : Buffer.from(row.err_payload)
+        : null;
+      step = {
+        idx,
+        stepType,
+        status,
+        isGenerating: status === 8,
+        isPending: status === 1,
+        isRunning: status === 1 || status === 8,
+        isDone: status === 3,
+        isCanceled: status === 6,
+        isError: stepType === 17 || status === 4 || status === 7,
+        errorText: errBuf ? extractReadableDbErrorSummary(errBuf) : '',
+        dbMtimeMs,
+      };
+    }
+  } catch {
+    // 忽略表不存在、并发锁或旧版库
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {}
+    }
+  }
+
+  if (useCache) {
+    if (latestStepCache.size >= MAX_LATEST_STEP_CACHE) {
+      const oldestKey = latestStepCache.keys().next().value;
+      latestStepCache.delete(oldestKey);
+    }
+    latestStepCache.set(cacheKey, { sig, step });
+  }
+  return step;
 }
 
 /**
@@ -1179,7 +1306,7 @@ export function formatSubagentModelInfo(rawModel, parentModelName, resolvedDispl
       model: 'Flash',
       modelKey: 'flash',
       modelBadge: '⚡ Flash',
-      modelDesc: resolved || '快速执行 · Gemini Flash / 3.8 Flash',
+      modelDesc: resolved || '快速执行 · Gemini 4 Hydrogen (High)',
       rawModel: raw,
     };
   }
@@ -1188,7 +1315,7 @@ export function formatSubagentModelInfo(rawModel, parentModelName, resolvedDispl
       model: 'Pro',
       modelKey: 'pro',
       modelBadge: '🧠 Pro',
-      modelDesc: resolved || '高阶推理 · Gemini 4 Pro Tier',
+      modelDesc: resolved || '高阶推理 · Gemini 4 Hydrogen (XHigh)',
       rawModel: raw,
     };
   }
