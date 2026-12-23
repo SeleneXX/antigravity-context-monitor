@@ -56,6 +56,7 @@ export function getModelMaxWindow(modelName, promptTokens = 0) {
       m.includes('carbon') ||
       m.includes('argon') ||
       m.includes('hydrogen') ||
+      m.includes('helium') ||
       m.includes('orchestrator') ||
       m.includes('gemini 4') ||
       m.includes('gemini-4')
@@ -77,7 +78,8 @@ export function getModelMaxWindow(modelName, promptTokens = 0) {
 export function getModelPricingTier(modelName) {
   if (!modelName) return 'gemini-flash';
   const m = String(modelName).toLowerCase();
-  // 先判定 Hydrogen / 调度执行 worker，防止名称中的 flash 或 orchestrator 被误归到 3.8 Flash 或 Carbon
+  // 先判定 Hydrogen / Helium / 调度执行 worker，防止名称中的 flash 或 orchestrator 被误归到 3.8 Flash 或 Carbon
+  if (m.includes('helium')) return 'gemini-4-helium';
   if (m.includes('hydrogen') || m.includes('gemini-flash-worker-agy')) return 'gemini-4-hydrogen';
   if (m.includes('neon') || m.includes('carbon') || m.includes('argon') || m.includes('orchestrator') || m.includes('gemini 4') || m.includes('gemini-4')) {
     return 'gemini-4-carbon';
@@ -140,6 +142,11 @@ for (const [k, v] of Object.entries(SWARM_MODEL_DISPLAY_NAMES)) {
   if (!DISPLAY_NAME_TO_CANONICAL_ID.has(dispKey)) {
     DISPLAY_NAME_TO_CANONICAL_ID.set(dispKey, k);
   }
+  // 兼容新版 AGY 省略代次号 "4 " 的展示名（如 "Gemini Neon (High)" / "Gemini Carbon (Medium)"）
+  const shortDispKey = dispKey.replace(/\bgemini\s+4\s+/g, 'gemini ');
+  if (shortDispKey !== dispKey && !DISPLAY_NAME_TO_CANONICAL_ID.has(shortDispKey)) {
+    DISPLAY_NAME_TO_CANONICAL_ID.set(shortDispKey, k);
+  }
 }
 
 function formatReadableModelId(modelKey) {
@@ -185,15 +192,18 @@ export function normalizeCanonicalModel(rawModelId = '', rawDisplayName = '') {
     modelKey = 'unknown';
   }
 
-  // 利用展示名反查统一标准键：补全裸 modelId 缺失的思考档位（如 gemini-4-neon -> gemini-4-neon-high），并合并同展示名别名（如 tiered）
+  // 利用展示名反查统一标准键：补全裸 modelId 缺失的思考档位（如 gemini-4-neon -> gemini-4-neon-high），并合并同展示名别名（如 tiered / 省略 "4 "）
   const effectiveDispLower = (dispClean || SWARM_MODEL_DISPLAY_NAMES[modelKey] || '').toLowerCase();
   if (effectiveDispLower && DISPLAY_NAME_TO_CANONICAL_ID.has(effectiveDispLower)) {
     const mappedKey = DISPLAY_NAME_TO_CANONICAL_ID.get(effectiveDispLower);
     const mappedForRaw = (SWARM_MODEL_DISPLAY_NAMES[modelKey] || '').toLowerCase();
+    const mappedForRawShort = mappedForRaw.replace(/\bgemini\s+4\s+/g, 'gemini ');
+    const effectiveShort = effectiveDispLower.replace(/\bgemini\s+4\s+/g, 'gemini ');
     if (
       !SWARM_MODEL_DISPLAY_NAMES[modelKey] ||
       mappedKey.startsWith(`${modelKey}-`) ||
-      mappedForRaw === effectiveDispLower
+      mappedForRaw === effectiveDispLower ||
+      mappedForRawShort === effectiveShort
     ) {
       modelKey = mappedKey;
     }
@@ -1306,7 +1316,7 @@ export function formatSubagentModelInfo(rawModel, parentModelName, resolvedDispl
       model: 'Flash',
       modelKey: 'flash',
       modelBadge: '⚡ Flash',
-      modelDesc: resolved || '快速执行 · Gemini 4 Hydrogen (High)',
+      modelDesc: resolved || '快速执行 · Gemini Hydrogen (High)',
       rawModel: raw,
     };
   }
@@ -1315,18 +1325,34 @@ export function formatSubagentModelInfo(rawModel, parentModelName, resolvedDispl
       model: 'Pro',
       modelKey: 'pro',
       modelBadge: '🧠 Pro',
-      modelDesc: resolved || '高阶推理 · Gemini 4 Hydrogen (XHigh)',
+      modelDesc: resolved || '高阶推理 · Gemini Helium (XHigh)',
       rawModel: raw,
     };
   }
 
   // 2) 具体模型 ID / 展示名（常见于 Swarm Worker 或 DB 实测模型）
   if (targetLower.includes('orchestrator')) {
-    const subVariant = targetLower.includes('argon') ? 'Argon' : targetLower.includes('carbon') ? 'Carbon' : '';
+    const subVariant = targetLower.includes('neon')
+      ? 'Neon'
+      : targetLower.includes('argon')
+        ? 'Argon'
+        : targetLower.includes('carbon')
+          ? 'Carbon'
+          : '';
     return {
       model: subVariant ? `Orchestrator (${subVariant})` : 'Orchestrator',
       modelKey: 'orchestrator',
       modelBadge: subVariant ? `🎼 Orchestrator (${subVariant})` : '🎼 Orchestrator',
+      modelDesc: displayTarget,
+      rawModel: raw,
+    };
+  }
+  if (targetLower.includes('helium')) {
+    const eff = extractEffortLabel(displayTarget);
+    return {
+      model: eff ? `Helium (${eff})` : 'Helium',
+      modelKey: 'helium',
+      modelBadge: eff ? `🎈 Helium · ${eff}` : '🎈 Helium',
       modelDesc: displayTarget,
       rawModel: raw,
     };

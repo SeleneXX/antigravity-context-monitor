@@ -741,6 +741,90 @@ button:active {
   box-shadow: 0 2px 8px rgba(56, 189, 248, 0.14);
 }
 
+/* 独立外部 DSH Workers 卡片（与 Subagent 嵌套子 DSH 共用淡靛蓝视觉语言） */
+.dsh-workers-card {
+  border-color: rgba(99, 102, 241, 0.3);
+  background: linear-gradient(180deg, rgba(99, 102, 241, 0.05) 0%, var(--card-bg) 42%);
+}
+
+.dsh-workers-card.collapsed {
+  padding-bottom: 12px;
+}
+
+.dsh-card-header {
+  cursor: pointer;
+  user-select: none;
+  margin-bottom: 10px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dsh-workers-card.collapsed .dsh-card-header {
+  margin-bottom: 0;
+}
+
+.dsh-card-header:hover .dsh-card-title-left {
+  color: #c7d2fe;
+}
+
+.dsh-card-title-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #a5b4fc;
+  transition: color 0.15s;
+}
+
+.dsh-card-caret {
+  font-size: 11px;
+  color: #818cf8;
+  width: 10px;
+  text-align: center;
+}
+
+.dsh-header-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(99, 102, 241, 0.18);
+  color: #c7d2fe;
+  border: 1px solid rgba(99, 102, 241, 0.34);
+}
+
+.dsh-header-pill.has-running {
+  background: rgba(56, 189, 248, 0.16);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.38);
+}
+
+.dsh-isolated-hint {
+  font-size: 10.5px;
+  font-weight: 500;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--text-muted);
+}
+
+.subagent-card.dsh-top-card {
+  border-color: rgba(99, 102, 241, 0.24);
+}
+
+.subagent-card.dsh-top-card:hover {
+  border-color: rgba(99, 102, 241, 0.45);
+}
+
+.subagent-card.dsh-top-card.running {
+  border-color: rgba(56, 189, 248, 0.5);
+  background: linear-gradient(180deg, #131826 0%, #10121a 100%);
+  box-shadow: 0 2px 10px rgba(56, 189, 248, 0.14);
+}
+
 .model-tag {
   font-size: 9.5px;
   padding: 1px 6px;
@@ -774,6 +858,12 @@ button:active {
   background: rgba(158, 206, 106, 0.16);
   color: #9ece6a;
   border: 1px solid rgba(158, 206, 106, 0.35);
+}
+
+.model-tag.model-helium {
+  background: rgba(56, 189, 248, 0.16);
+  color: #38bdf8;
+  border: 1px solid rgba(56, 189, 248, 0.35);
 }
 
 .model-tag.model-neon {

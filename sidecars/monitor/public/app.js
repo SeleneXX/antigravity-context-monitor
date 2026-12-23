@@ -4,8 +4,9 @@
   let lastData = null;
   let initialUiVersion = window.__MONITOR_UI_VERSION__ || null;
   let toastTimer = null;
-  // 记录用户手动折叠的子 DSH 分组（默认展开），防止 1.5s 轮询重绘丢失折叠状态
+  // 记录用户手动折叠的子 DSH 分组与独立 DSH 卡片状态（默认展开），防止 1.5s 轮询重绘丢失折叠状态
   const collapsedChildDshGroups = new Set();
+  let dshCardCollapsed = false;
 
   function formatNumber(num) {
     if (!num) return '0';
@@ -287,7 +288,7 @@
   function renderSingleAgentCard(sa, { isChild = false } = {}) {
     let statusClass = 'done';
     let statusText = 'DONE';
-    let cardExtraClass = isChild ? 'subagent-child-card' : '';
+    let cardExtraClass = isChild ? 'subagent-child-card' : sa.isDshWorker ? 'dsh-top-card' : '';
     if (sa.status === 'RUNNING') {
       statusClass = 'running';
       statusText = sa.statusDetail ? `RUNNING · ${sa.statusDetail}` : 'RUNNING';
@@ -438,41 +439,98 @@
     const nativeList = subList.filter((s) => !s.isDshWorker);
     const topDshList = subList.filter((s) => s.isDshWorker);
     const nestedDshList = nativeList.flatMap((s) => (Array.isArray(s.childDshWorkers) ? s.childDshWorkers : []));
-    const allDshList = [...topDshList, ...nestedDshList];
-    const allItems = [...nativeList, ...allDshList];
 
-    const runningCount = allItems.filter((s) => s.status === 'RUNNING').length;
-    const waitingCount = nativeList.filter((s) => s.status === 'WAITING').length;
+    const subagentsCard = document.getElementById('subagentsCard');
     const headerBadge = document.getElementById('subagentsHeaderBadge');
-    const countParts = [];
-    if (nativeList.length > 0) countParts.push(`${nativeList.length} 个子智能体`);
-    if (allDshList.length > 0) countParts.push(`${allDshList.length} 个 DSH`);
-    const countLabel = countParts.length > 0 ? countParts.join(' · ') : '0 个子智能体';
-    const stateNotes = [];
-    if (runningCount > 0) stateNotes.push(`${runningCount} 运行中`);
-    if (waitingCount > 0) stateNotes.push(`${waitingCount} 待命`);
-    headerBadge.textContent =
-      stateNotes.length > 0 ? `${countLabel} (${stateNotes.join(' · ')})` : countLabel;
-
     const container = document.getElementById('subagentsContent');
-    if (!subList || subList.length === 0) {
-      container.innerHTML = `
-        <div class="subagent-empty">
-          <div class="subagent-empty-icon">🛡️</div>
-          <div class="subagent-empty-title">当前会话未唤起 Subagent / Workflow / Swarm / DSH Worker</div>
-          <div class="subagent-empty-desc">
-            所有任务均在主 Agent 上下文中完成。当唤起 <code>invoke_subagent</code>、<code>run_workflow</code>、<code>Swarm Mode</code> 或 <code>dsh_spawn</code> 时，各子智能体与 Worker 的独立 Token 消耗、运行状态与真实模型层级将在此实时呈现。
+
+    // 当会话仅有主 Agent 直调 DSH、无任何 AGY 原生 Subagent 时，自动隐藏空 SUBAGENTS 卡片避免违和
+    const hideEmptySubagentsCard = nativeList.length === 0 && topDshList.length > 0;
+    if (subagentsCard) {
+      subagentsCard.style.display = hideEmptySubagentsCard ? 'none' : '';
+    }
+
+    if (!hideEmptySubagentsCard) {
+      const nativeRunning = nativeList.filter((s) => s.status === 'RUNNING').length;
+      const nativeWaiting = nativeList.filter((s) => s.status === 'WAITING').length;
+      const nestedRunning = nestedDshList.filter((s) => s.status === 'RUNNING').length;
+      const stateNotes = [];
+      if (nativeRunning > 0) stateNotes.push(`${nativeRunning} 运行中`);
+      if (nativeWaiting > 0) stateNotes.push(`${nativeWaiting} 待命`);
+      if (nestedDshList.length > 0) {
+        stateNotes.push(
+          nestedRunning > 0
+            ? `含 ${nestedDshList.length} 子 DSH (${nestedRunning} 运行中)`
+            : `含 ${nestedDshList.length} 子 DSH`
+        );
+      }
+      headerBadge.textContent =
+        stateNotes.length > 0
+          ? `${nativeList.length} 个子智能体 (${stateNotes.join(' · ')})`
+          : `${nativeList.length} 个子智能体`;
+
+      if (nativeList.length === 0) {
+        // 未安装 dsh-workers 或未唤起任何子代理时保持原汁原味的 AGY 空态提示
+        container.innerHTML = `
+          <div class="subagent-empty">
+            <div class="subagent-empty-icon">🛡️</div>
+            <div class="subagent-empty-title">当前会话未唤起 Subagent / Workflow / Swarm</div>
+            <div class="subagent-empty-desc">
+              所有任务均在主 Agent 上下文中完成。当唤起 <code>invoke_subagent</code>、<code>run_workflow</code> 或启用 <code>Swarm Mode</code> 时，各子智能体与 Worker 的独立 Token 消耗、看板待命态与真实模型层级将在此实时呈现。
+            </div>
           </div>
-        </div>
-      `;
+        `;
+      } else {
+        // 保持滚动条纵向位置，避免 1.5 秒定时轮询重绘导致滚动跳回顶部
+        const prevScrollTop = container.scrollTop;
+        const cardsHtml = nativeList.map((sa) => renderSingleAgentCard(sa, { isChild: false })).join('');
+        container.innerHTML = `<div class="subagent-list">${cardsHtml}</div>`;
+        container.scrollTop = prevScrollTop;
+      }
+    }
+
+    renderDshWorkersCard(topDshList);
+  }
+
+  function renderDshWorkersCard(topDshList) {
+    const card = document.getElementById('dshWorkersCard');
+    const toggleEl = document.getElementById('dshCardToggle');
+    const caretEl = document.getElementById('dshCardCaret');
+    const countBadge = document.getElementById('dshHeaderCountBadge');
+    const content = document.getElementById('dshWorkersContent');
+    if (!card || !content) return;
+
+    // 仅当主 Agent 直接唤起过 DSH Worker 时展示独立卡片；未安装 dsh-workers 或无调用时完全隐藏零占位
+    if (!topDshList || topDshList.length === 0) {
+      card.style.display = 'none';
+      content.innerHTML = '';
       return;
     }
 
-    // 保持滚动条纵向位置，避免 1.5 秒定时轮询重绘导致滚动跳回顶部
-    const prevScrollTop = container.scrollTop;
-    const cardsHtml = subList.map((sa) => renderSingleAgentCard(sa, { isChild: false })).join('');
-    container.innerHTML = `<div class="subagent-list">${cardsHtml}</div>`;
-    container.scrollTop = prevScrollTop;
+    card.style.display = '';
+    card.classList.toggle('collapsed', dshCardCollapsed);
+    if (toggleEl) toggleEl.setAttribute('aria-expanded', String(!dshCardCollapsed));
+    if (caretEl) caretEl.textContent = dshCardCollapsed ? '▸' : '▾';
+
+    const runningCount = topDshList.filter((s) => s.status === 'RUNNING').length;
+    if (countBadge) {
+      countBadge.classList.toggle('has-running', runningCount > 0);
+      countBadge.innerHTML =
+        runningCount > 0
+          ? `<span class="child-dsh-run-dot"></span>${topDshList.length} 个 Worker · ${runningCount} 运行中`
+          : `${topDshList.length} 个 Worker`;
+    }
+
+    if (dshCardCollapsed) {
+      content.style.display = 'none';
+      return;
+    }
+
+    content.style.display = '';
+    const prevScrollTop = content.scrollTop;
+    const cardsHtml = topDshList.map((dw) => renderSingleAgentCard(dw, { isChild: false })).join('');
+    content.innerHTML = `<div class="subagent-list">${cardsHtml}</div>`;
+    content.scrollTop = prevScrollTop;
   }
 
   function renderBreakdown(data, currentWindow) {
@@ -621,6 +679,22 @@
     renderBreakdown(data, currentWindow);
     renderHistory(data.history || []);
   }
+
+  // 独立 DSH Workers 卡片的折叠/展开切换
+  const toggleDshWorkersCard = () => {
+    dshCardCollapsed = !dshCardCollapsed;
+    if (lastData) {
+      const topDsh = (lastData.subagents || []).filter((s) => s.isDshWorker);
+      renderDshWorkersCard(topDsh);
+    }
+  };
+  document.getElementById('dshCardToggle')?.addEventListener('click', toggleDshWorkersCard);
+  document.getElementById('dshCardToggle')?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' || ev.key === ' ') {
+      ev.preventDefault();
+      toggleDshWorkersCard();
+    }
+  });
 
   // Subagent 下嵌套子 DSH 分组的折叠/展开切换（事件委托，不受 1.5s 轮询重绘影响）
   document.getElementById('subagentsContent')?.addEventListener('click', (ev) => {

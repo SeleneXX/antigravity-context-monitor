@@ -24,12 +24,15 @@ export const SWARM_MODEL_DISPLAY_NAMES = {
   'gemini-4-neon-medium': 'Gemini 4 Neon (Medium)',
   'gemini-4-neon-high': 'Gemini 4 Neon (High)',
   'gemini-4-neon-xhigh': 'Gemini 4 Neon (XHigh)',
+  'gemini-4-carbon': 'Gemini 4 Carbon',
   'gemini-4-carbon-low': 'Gemini 4 Carbon (Low)',
   'gemini-4-carbon-medium': 'Gemini 4 Carbon (Medium)',
   'gemini-4-carbon-high': 'Gemini 4 Carbon (High)',
+  'gemini-4-argon': 'Gemini 4 Argon',
   'gemini-4-argon-low': 'Gemini 4 Argon (Low)',
   'gemini-4-argon-medium': 'Gemini 4 Argon (Medium)',
   'gemini-4-argon-high': 'Gemini 4 Argon (High)',
+  'gemini-4-hydrogen': 'Gemini 4 Hydrogen',
   'gemini-4-hydrogen-low': 'Gemini 4 Hydrogen (Low)',
   'gemini-4-hydrogen-medium': 'Gemini 4 Hydrogen (Medium)',
   'gemini-4-hydrogen-high': 'Gemini 4 Hydrogen (High)',
@@ -38,12 +41,26 @@ export const SWARM_MODEL_DISPLAY_NAMES = {
   'gemini-4-hydrogen-tiered-medium': 'Gemini 4 Hydrogen (Medium)',
   'gemini-4-hydrogen-tiered-high': 'Gemini 4 Hydrogen (High)',
   'gemini-4-hydrogen-tiered-xhigh': 'Gemini 4 Hydrogen (XHigh)',
+  'gemini-4-helium': 'Gemini Helium',
+  'gemini-4-helium-low': 'Gemini Helium (Low)',
+  'gemini-4-helium-medium': 'Gemini Helium (Medium)',
+  'gemini-4-helium-high': 'Gemini Helium (High)',
+  'gemini-4-helium-xhigh': 'Gemini Helium (XHigh)',
+  'gemini-4-helium-tiered-low': 'Gemini Helium (Low)',
+  'gemini-4-helium-tiered-medium': 'Gemini Helium (Medium)',
+  'gemini-4-helium-tiered-high': 'Gemini Helium (High)',
+  'gemini-4-helium-tiered-xhigh': 'Gemini Helium (XHigh)',
+  'gemini-helium-tiered-low': 'Gemini Helium (Low)',
+  'gemini-helium-tiered-medium': 'Gemini Helium (Medium)',
+  'gemini-helium-tiered-high': 'Gemini Helium (High)',
+  'gemini-helium-tiered-xhigh': 'Gemini Helium (XHigh)',
   'gemini-3.8-flash-low': 'Gemini 3.8 Flash (Low)',
   'gemini-3.8-flash-medium': 'Gemini 3.8 Flash (Medium)',
   'gemini-3.8-flash-high': 'Gemini 3.8 Flash (High)',
   'gemini-3.5-flash-lite': 'Gemini 3.5 Flash Lite',
   'gemini-flash-worker-agy': 'Gemini 4 Hydrogen (Orchestrator)',
   'gemini-pro-orchestrator': 'Orchestrator (Carbon)',
+  'gemini-pro-orchestrator-neon': 'Orchestrator (Neon)',
   'gemini-pro-orchestrator-argon': 'Orchestrator (Argon)',
   'claude-opus-5-5-low': 'Claude Opus 5.5 (Low)',
   'claude-opus-5-5-medium': 'Claude Opus 5.5 (Medium)',
@@ -60,7 +77,7 @@ export const DEFAULT_MAX_WINDOW = 256000;
 // 平台自动压缩安全阈值（非物理极限窗口，而是触发自动摘要截断的实际水位线）
 export const COMPACTION_THRESHOLDS = {
   CLAUDE: 512000,   // Claude Opus / Sonnet 系列保持 512k 压缩水位
-  GEMINI_4: 512000, // Gemini 4 Carbon / Argon / Hydrogen 及其 Orchestrator 上下文翻倍至 512k
+  GEMINI_4: 512000, // Gemini 4 Carbon / Argon / Hydrogen / Helium 及其 Orchestrator 上下文翻倍至 512k
   GEMINI: 256000,   // Gemini 3.8 Flash / 3.5 Flash Lite / Flash Worker 保持 256k
   GPT_OSS: 128000,  // 开源或第三方小窗口模型
 };
@@ -73,8 +90,10 @@ export const PRICING_TABLE = {
   'gemini-flash-lite': { label: 'Gemini 3.5 Flash-Lite', input: 0.30, output: 2.50, cacheRead: 0.030 },
   'gemini-flash':      { label: 'Gemini 3.8 Flash',      input: 0.75, output: 3.75, cacheRead: 0.075 },
   'gemini-4-hydrogen': { label: 'Gemini 4 Hydrogen',     input: 1.50, output: 7.50, cacheRead: 0.075 },
+  // 暂沿用被替代的 Hydrogen 参考单价，待官方 Helium 定价公布后校准
+  'gemini-4-helium':   { label: 'Gemini Helium',         input: 1.50, output: 7.50, cacheRead: 0.075 },
   'gemini-4-carbon':   {
-    label: 'Gemini 4 Carbon / Argon',
+    label: 'Gemini 4 Neon / Carbon',
     input: 2.00,
     output: 10.0,
     cacheRead: 0.100,

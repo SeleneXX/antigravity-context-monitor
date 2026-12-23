@@ -181,6 +181,19 @@
       <div id="subagentsContent"></div>
     </div>
 
+    <!-- 外部 DSH Workers 独立面板（仅当主 Agent 直接唤起 DSH 时按需呈现，未安装 dsh-workers 时完全隐藏零占位） -->
+    <div class="card dsh-workers-card" id="dshWorkersCard" style="display: none;">
+      <div class="card-title dsh-card-header" id="dshCardToggle" role="button" tabindex="0" aria-expanded="true" title="点击折叠或展开主 Agent 唤起的 DSH Workers">
+        <div class="dsh-card-title-left">
+          <span class="dsh-card-caret" id="dshCardCaret">▾</span>
+          <span>🐋 DSH Workers · 外部代理会话</span>
+          <span id="dshHeaderCountBadge" class="dsh-header-pill">0 个 Worker</span>
+        </div>
+        <span class="dsh-isolated-hint">独立统计 · 不计入 AGY 汇总与账本</span>
+      </div>
+      <div id="dshWorkersContent"></div>
+    </div>
+
     <!-- 上下文分类点阵图 -->
     <div class="card">
       <div class="card-title">

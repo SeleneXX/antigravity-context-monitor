@@ -24,8 +24,8 @@ import {
 
 const SETTINGS_FILE = path.join(MONITOR_DATA_DIR, 'profile_settings.json');
 const LEDGER_CACHE_FILE = path.join(MONITOR_DATA_DIR, 'ledger_cache_v1.json');
-// v5: 规范化 Neon/Hydrogen 思考档位键与 tiered 别名，触发增量账本重算
-const CACHE_SCHEMA_VERSION = 5;
+// v7: 兼容省略 "4 " 的 Neon/Carbon/Hydrogen 展示名分档归一化与 Orchestrator (Neon)，触发增量账本重算
+const CACHE_SCHEMA_VERSION = 7;
 const MAX_SPEED_SAMPLES_PER_CONV = 60;
 const MAX_SPEED_SAMPLES_PER_MODEL = 200;
 const MEMORY_TTL_MS = 3000;
